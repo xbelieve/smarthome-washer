@@ -34,33 +34,87 @@ const homegraph = google.homegraph({
 });
 // Hardcoded user ID
 const USER_ID = '123';
+const WASHER_ID = 'washer';
+const DEFAULT_WASHER_STATE = {
+  OnOff: {on: false},
+  RunCycle: {dummy: false},
+  StartStop: {
+    isPaused: false,
+    isRunning: false,
+  },
+};
 
-exports.login = functions.https.onRequest((request, response) => {
-  if (request.method === 'GET') {
-    functions.logger.log('Requesting login page');
-    response.send(`
+const isValidResponseUrl = (value) => {
+  return typeof value === 'string' &&
+    value.trim() !== '' &&
+    value !== 'undefined' &&
+    value !== 'null';
+};
+
+const escapeHtml = (value) => value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+const renderLoginPage = (responseurl) => {
+  if (!isValidResponseUrl(responseurl)) {
+    return `
+    <html>
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <body>
+        <p>Missing account linking callback URL.</p>
+        <p>
+          Start this flow again from Google Home or your Google Assistant app.
+        </p>
+      </body>
+    </html>
+  `;
+  }
+
+  return `
     <html>
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <body>
         <form action="/login" method="post">
           <input type="hidden"
-            name="responseurl" value="${request.query.responseurl}" />
+            name="responseurl" value="${escapeHtml(responseurl)}" />
           <button type="submit" style="font-size:14pt">
             Link this service to Google
           </button>
         </form>
       </body>
     </html>
-  `);
+  `;
+};
+
+exports.login = functions.https.onRequest((request, response) => {
+  if (request.method === 'GET') {
+    functions.logger.log('Requesting login page');
+    const responseurl = request.query.responseurl;
+    const statusCode = isValidResponseUrl(responseurl) ? 200 : 400;
+    response.status(statusCode).send(renderLoginPage(responseurl));
   } else if (request.method === 'POST') {
     // Here, you should validate the user account.
     // In this sample, we do not do that.
-    const responseurl = decodeURIComponent(request.body.responseurl);
-    functions.logger.log(`Redirect to ${responseurl}`);
-    return response.redirect(responseurl);
+    const responseurl = request.body && request.body.responseurl;
+    if (!isValidResponseUrl(responseurl)) {
+      functions.logger.warn('Missing responseurl during account linking POST');
+      return response.status(400).send('Missing account linking callback URL.');
+    }
+
+    const decodedResponseUrl = decodeURIComponent(responseurl);
+    if (!isValidResponseUrl(decodedResponseUrl)) {
+      functions.logger.warn(
+          'Invalid decoded responseurl during account linking POST');
+      return response.status(400).send('Invalid account linking callback URL.');
+    }
+
+    functions.logger.log(`Redirect to ${decodedResponseUrl}`);
+    return response.redirect(decodedResponseUrl);
   } else {
     // Unsupported method
-    response.send(405, 'Method Not Allowed');
+    return response.status(405).send('Method Not Allowed');
   }
 });
 
@@ -101,37 +155,179 @@ exports.faketoken = functions.https.onRequest((request, response) => {
 
 const app = smarthome();
 
+const buildSyncResponse = (requestId) => ({
+  requestId: requestId,
+  payload: {
+    agentUserId: USER_ID,
+    devices: [{
+      id: WASHER_ID,
+      type: 'action.devices.types.WASHER',
+      traits: [
+        'action.devices.traits.OnOff',
+        'action.devices.traits.StartStop',
+      ],
+      name: {
+        defaultNames: ['Smart Home Washer'],
+        name: 'Smart Washer',
+        nicknames: ['Washer'],
+      },
+      willReportState: false,
+      roomHint: 'Laundry room',
+      deviceInfo: {
+        manufacturer: 'allenxhome',
+        model: 'washer-start',
+        hwVersion: '1.0',
+        swVersion: '1.0',
+      },
+      attributes: {
+        pausable: true,
+      },
+    }],
+  },
+});
+
+const getWasherState = async () => {
+  const snapshot = await getFirebaseRef().child(WASHER_ID).once('value');
+  const state = snapshot.val();
+
+  if (!state) {
+    return DEFAULT_WASHER_STATE;
+  }
+
+  return {
+    OnOff: {
+      on: Boolean(state.OnOff && state.OnOff.on),
+    },
+    RunCycle: {
+      dummy: Boolean(state.RunCycle && state.RunCycle.dummy),
+    },
+    StartStop: {
+      isPaused: Boolean(state.StartStop && state.StartStop.isPaused),
+      isRunning: Boolean(state.StartStop && state.StartStop.isRunning),
+    },
+  };
+};
+
+const toQueryState = (washerState) => ({
+  online: true,
+  on: washerState.OnOff.on,
+  isPaused: washerState.StartStop.isPaused,
+  isRunning: washerState.StartStop.isRunning,
+});
+
+const saveWasherState = async (washerState) => {
+  await getFirebaseRef().child(WASHER_ID).set(washerState);
+};
+
 app.onSync((body) => {
-  // TODO: Implement full SYNC response
-  return {};
+  return buildSyncResponse(body.requestId);
 });
 
 const queryFirebase = async (deviceId) => {
-  const snapshot = await firebaseRef.child(deviceId).once('value');
-  const snapshotVal = snapshot.val();
-  // TODO: Define device states to return
-  return {};
+  if (deviceId !== WASHER_ID) {
+    return null;
+  }
+
+  return getWasherState();
 };
 
 // eslint-disable-next-line
 const queryDevice = async (deviceId) => {
   const data = await queryFirebase(deviceId);
-  // TODO: Define device states to return
-  return {};
+  if (!data) {
+    return {
+      online: false,
+    };
+  }
+
+  return toQueryState(data);
 };
 
-app.onQuery((body) => {
-  // TODO: Implement QUERY response
-  return {};
+app.onQuery(async (body) => {
+  const devices = body.inputs[0].payload.devices;
+  const payload = {};
+
+  for (const device of devices) {
+    payload[device.id] = await queryDevice(device.id);
+  }
+
+  return {
+    requestId: body.requestId,
+    payload: {
+      devices: payload,
+    },
+  };
 });
 
 const updateDevice = async (execution, deviceId) => {
-  // TODO: Add commands to change device states
+  if (deviceId !== WASHER_ID) {
+    return {
+      ids: [deviceId],
+      status: 'ERROR',
+      errorCode: 'deviceNotFound',
+    };
+  }
+
+  const washerState = await getWasherState();
+
+  switch (execution.command) {
+    case 'action.devices.commands.OnOff':
+      washerState.OnOff.on = Boolean(execution.params.on);
+      if (!washerState.OnOff.on) {
+        washerState.StartStop.isRunning = false;
+        washerState.StartStop.isPaused = false;
+      }
+      break;
+    case 'action.devices.commands.StartStop':
+      washerState.StartStop.isRunning = Boolean(execution.params.start);
+      washerState.StartStop.isPaused = false;
+      washerState.OnOff.on = washerState.StartStop.isRunning ||
+        washerState.OnOff.on;
+      if (!washerState.StartStop.isRunning) {
+        washerState.StartStop.isPaused = false;
+      }
+      break;
+    case 'action.devices.commands.PauseUnpause':
+      washerState.StartStop.isPaused = Boolean(execution.params.pause);
+      washerState.StartStop.isRunning = washerState.StartStop.isPaused ?
+        false : washerState.OnOff.on;
+      break;
+    default:
+      return {
+        ids: [deviceId],
+        status: 'ERROR',
+        errorCode: 'functionNotSupported',
+      };
+  }
+
+  await saveWasherState(washerState);
+
+  return {
+    ids: [deviceId],
+    status: 'SUCCESS',
+    states: toQueryState(washerState),
+  };
 };
 
-app.onExecute((body) => {
-  // TODO: Implement EXECUTE response
-  return {};
+app.onExecute(async (body) => {
+  const commands = [];
+
+  for (const input of body.inputs) {
+    for (const command of input.payload.commands) {
+      for (const execution of command.execution) {
+        for (const device of command.devices) {
+          commands.push(await updateDevice(execution, device.id));
+        }
+      }
+    }
+  }
+
+  return {
+    requestId: body.requestId,
+    payload: {
+      commands: commands,
+    },
+  };
 });
 
 app.onDisconnect((body, headers) => {
@@ -146,8 +342,17 @@ exports.requestsync = functions.https.onRequest(async (request, response) => {
   response.set('Access-Control-Allow-Origin', '*');
   functions.logger.info(`Request SYNC for user ${USER_ID}`);
 
-  // TODO: Call HomeGraph API for user '123'
-  response.status(500).send(`Request SYNC not implemented`);
+  try {
+    await homegraph.devices.requestSync({
+      requestBody: {
+        agentUserId: USER_ID,
+      },
+    });
+    response.status(200).send('Request SYNC sent');
+  } catch (err) {
+    functions.logger.error('Request SYNC failed', err);
+    response.status(500).send('Request SYNC failed');
+  }
 });
 
 /**
